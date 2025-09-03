@@ -1,0 +1,167 @@
+#!/bin/sh
+
+current_dir=$(pwd)
+# main_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+function Allclean() {
+    if [ -d "$results_path" ]; then
+        rm -r "$results_path"
+    fi
+    mkdir "$results_path"
+}
+
+function Allrun() {
+    num_simulations=$(ls "$sims_path"/*.yaml | wc -l)
+    if [ "$num_simulations" -eq 0 ]; then
+        echo "No YAML files found in $sims_folder. Exiting."
+        exit 1
+    fi
+
+    PYTHON_CODE_TEMPLATE="
+import os,sys
+from xppbe import RunSimulation
+yaml_path = os.path.abspath(sys.argv[1])
+simulation_name = os.path.basename(yaml_path).replace('.yaml','')
+results_path = os.path.join('${results_path}',simulation_name)
+molecule_dir = '${molecule_dir}' if '${molecule_dir}' else None
+known_method = '${known_method}' if '${known_method}' else None
+plot_mesh = '--mesh' in sys.argv
+    "
+
+    sims_count=0
+    for script_path in "$sims_path"/*.yaml
+    do
+        ((sims_count++))
+
+        echo ""
+        script_name=$(basename "$script_path")
+        base_name="${script_name%.yaml}"
+        echo "Running Simulation $sims_count : $script_name"
+
+        partition_simulation=$(yq '.partition_simulation' "$script_path")
+        if [ "$partition_simulation" = true ] && [ "$partition_simulation" != "null" ]; then
+            num_iters_per_step=$(yq '.num_iters_per_step' "$script_path")
+            total_N_iters=$(yq '.total_N_iters' "$script_path")
+            num_steps=$(echo "($total_N_iters / $num_iters_per_step)" | bc)
+            first_step=1
+
+            dir="$results_path/$base_name/iterations"
+            if [ -d "$dir" ]; then
+                max_iter=0
+                for dir in "$dir"/iter_*; do
+                    iter_num=${dir##*_} 
+                    if (( iter_num > max_iter )); then
+                        max_iter=$iter_num
+                        first_step=$(echo "( $max_iter/$num_iters_per_step) + 1" | bc)
+                    fi
+                done
+            fi
+
+            for (( i=first_step; i<=$num_steps; i++ ))
+            do
+                echo "Running step: $i" 
+                new_iters=$(echo "( $num_iters_per_step*$i)" | bc)
+                sed -i "s/^N_iters: [0-9]\+/N_iters: $new_iters/" $script_path
+                PYTHON_CODE="
+# '${script_name}'
+${PYTHON_CODE_TEMPLATE}
+RunSimulation(yaml_path,results_path,molecule_dir,False,None)
+                "
+                python -c "$PYTHON_CODE" "$script_path"
+            done
+        fi
+
+        PYTHON_CODE="
+# '${script_name}'
+${PYTHON_CODE_TEMPLATE}
+RunSimulation(yaml_path,results_path,molecule_dir,plot_mesh,known_method)
+        "
+        python -c "$PYTHON_CODE" "$script_path" "$mesh_flag"
+
+        echo "Ending Simulation $sims_count : $script_name"
+        echo ""
+    done
+}
+
+
+function PrintSims() {
+    for script_path in "$sims_path/"*.yaml
+    do
+        echo $(basename "$script_path")
+    done
+}
+
+
+function SimsStatus() {
+
+    printf "\n%-20s %-16s %-10s\n" "Simulation" "Iterations" "Progress (%)"
+    printf "%-20s %-16s %-10s\n" "--------------" "-------------" "------------"
+
+    for script_path in "$sims_path"/*.yaml
+    do
+        script_name=$(basename "$script_path")
+        base_name="${script_name%.yaml}"
+        
+        partition_simulation=$(yq '.partition_simulation' "$script_path")
+        if [ "$partition_simulation" = true ] && [ "$partition_simulation" != "null" ]; then
+            iterations=$(yq '.total_N_iters' "$script_path")
+        else
+            iterations=$(yq '.N_iters' "$script_path")
+        fi
+        
+        max_iter=0
+        dir="$results_path/$base_name/iterations"
+        if [ -d "$dir" ]; then
+            for dir in "$dir"/iter_*; do
+                if [ -d "$dir" ]; then
+                    iter_num=${dir##*_} 
+                    if [[ "$iter_num" =~ ^[0-9]+$ ]]; then
+                        if (( iter_num > max_iter )); then
+                            max_iter=$iter_num
+                        fi
+                    fi
+                fi
+            done
+            percentage=$(echo "scale=1; ($max_iter*100 / $iterations)" | bc)
+            printf "%-20s %-16s %-10s\n" "$base_name" "$max_iter/$iterations" "$percentage"
+        else
+            printf "%-20s %-16s %-10s\n" "$base_name" "$max_iter/$iterations" "0.0"
+        fi
+    done
+    echo ""
+}
+
+
+for arg in "$@"; do
+    case $arg in
+        --sims-path=*)
+        sims_path="${arg#*=}"
+        shift
+        ;;
+        --results-path=*)
+        results_path="${arg#*=}/results"
+        shift 
+        ;;
+        --molecule-dir=*)
+        molecule_dir="${arg#*=}"
+        shift 
+        ;;
+        --known-method=*)
+        known_method="${arg#*=}"
+        shift 
+        ;;
+        --mesh)
+        mesh_flag="--mesh"
+        shift
+        ;;
+        *)
+        remaining_args+=("$arg")
+        ;;
+    esac
+done
+
+if [[ ${#remaining_args[@]} -gt 0 ]]; then
+    for cmd in "${remaining_args[@]}"; do
+       "$cmd"
+    done
+fi
